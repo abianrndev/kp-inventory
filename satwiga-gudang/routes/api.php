@@ -34,6 +34,9 @@ Route::middleware('auth:sanctum')->group(function () {
     // Barang routes
     Route::apiResource('barangs', BarangController::class, ['as' => 'api']);
 
+    //generate kode
+    Route::get('/barangs/next-kode', [BarangController:: class, 'getNextKode'])->name('api.barangs.next-kode');
+
     // Transaksi Barang routes
     Route::apiResource('transaksi-barangs', TransaksiBarangController::class, ['as' => 'api']);
 

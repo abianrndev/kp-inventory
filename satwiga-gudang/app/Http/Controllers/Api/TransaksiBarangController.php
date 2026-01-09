@@ -8,80 +8,67 @@ use App\Models\Barang;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\Log;
 
 class TransaksiBarangController extends Controller
 {
     public function index(Request $request)
     {
-        $query = TransaksiBarang::with(['barang.kategori', 'user']);
+        try {
+            // Pastikan eager loading benar dengan nested relationship
+            $transaksis = TransaksiBarang::with([
+                'barang' => function($query) {
+                    $query->with('kategori');
+                },
+                'user'
+            ])->orderBy('created_at', 'desc')->get();
 
-        // Filter untuk client - hanya melihat transaksi sendiri
-        if ($request->user()->isClient()) {
-            $query->where('user_id', $request->user()->id);
+            return response()->json([
+                'status' => 'success',
+                'data' => $transaksis
+            ]);
+        } catch (\Exception $e) {
+            Log:: error('Error fetching transaksis: ' . $e->getMessage());
+            Log::error('Stack trace: ' . $e->getTraceAsString());
+            
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage()
+            ], 500);
         }
-
-        // Filter berdasarkan jenis transaksi
-        if ($request->has('jenis_transaksi')) {
-            $query->where('jenis_transaksi', $request->jenis_transaksi);
-        }
-
-        // Filter berdasarkan tanggal
-        if ($request->has('tanggal_mulai')) {
-            $query->whereDate('tanggal_transaksi', '>=', $request->tanggal_mulai);
-        }
-
-        if ($request->has('tanggal_selesai')) {
-            $query->whereDate('tanggal_transaksi', '<=', $request->tanggal_selesai);
-        }
-
-        $transaksis = $query->orderBy('created_at', 'desc')->get();
-
-        return response()->json([
-            'status' => 'success',
-            'data' => $transaksis
-        ]);
     }
 
     public function store(Request $request)
     {
-        $validator = Validator::make($request->all(), [
-            'barang_id' => 'required|exists:barangs,id',
-            'jenis_transaksi' => 'required|in:masuk,keluar',
-            'jumlah' => 'required|integer|min:1',
-            'tanggal_transaksi' => 'required|date',
-            'keterangan' => 'nullable|string',
-        ], [
-            'barang_id.required' => 'Barang wajib dipilih',
-            'barang_id.exists' => 'Barang tidak valid',
-            'jenis_transaksi.required' => 'Jenis transaksi wajib dipilih',
-            'jenis_transaksi.in' => 'Jenis transaksi harus masuk atau keluar',
-            'jumlah.required' => 'Jumlah wajib diisi',
-            'jumlah.min' => 'Jumlah minimal 1',
-            'tanggal_transaksi.required' => 'Tanggal transaksi wajib diisi',
-        ]);
+        try {
+            $validator = Validator::make($request->all(), [
+                'barang_id' => 'required|exists:barangs,id',
+                'jenis_transaksi' => 'required|in:masuk,keluar',
+                'jumlah' => 'required|integer|min: 1',
+                'tanggal_transaksi' => 'required|date',
+                'keterangan' => 'nullable|string',
+            ]);
 
-        if ($validator->fails()) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Validasi gagal',
-                'errors' => $validator->errors()
-            ], 422);
-        }
-
-        $barang = Barang::find($request->barang_id);
-
-        // Validasi stok untuk transaksi keluar
-        if ($request->jenis_transaksi === 'keluar') {
-            if ($barang->stok < $request->jumlah) {
+            if ($validator->fails()) {
                 return response()->json([
                     'status' => 'error',
-                    'message' => "Stok tidak mencukupi. Stok tersedia: {$barang->stok} {$barang->satuan}"
+                    'message' => 'Validasi gagal',
+                    'errors' => $validator->errors()
+                ], 422);
+            }
+
+            $barang = Barang::findOrFail($request->barang_id);
+
+            // Validasi stok
+            if ($request->jenis_transaksi === 'keluar' && $barang->stok < $request->jumlah) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => "Stok tidak mencukupi!  Stok tersedia: {$barang->stok} {$barang->satuan}"
                 ], 400);
             }
-        }
 
-        DB::beginTransaction();
-        try {
+            DB::beginTransaction();
+
             // Buat transaksi
             $transaksi = TransaksiBarang::create([
                 'barang_id' => $request->barang_id,
@@ -92,7 +79,7 @@ class TransaksiBarangController extends Controller
                 'keterangan' => $request->keterangan,
             ]);
 
-            // Update stok barang
+            // Update stok
             if ($request->jenis_transaksi === 'masuk') {
                 $barang->increment('stok', $request->jumlah);
             } else {
@@ -101,126 +88,186 @@ class TransaksiBarangController extends Controller
 
             DB::commit();
 
-            $transaksi->load(['barang.kategori', 'user']);
+            // Load relationships dengan nested
+            $transaksi->load([
+                'barang' => function($query) {
+                    $query->with('kategori');
+                },
+                'user'
+            ]);
 
             return response()->json([
                 'status' => 'success',
-                'message' => 'Transaksi berhasil dicatat',
+                'message' => 'Transaksi berhasil disimpan',
                 'data' => $transaksi
             ], 201);
 
         } catch (\Exception $e) {
-            DB::rollback();
+            DB::rollBack();
+            Log::error('Error storing transaksi: ' .  $e->getMessage());
+            Log::error('Stack trace: ' . $e->getTraceAsString());
+            
             return response()->json([
                 'status' => 'error',
-                'message' => 'Terjadi kesalahan saat menyimpan transaksi'
+                'message' => $e->getMessage()
             ], 500);
         }
     }
 
     public function show($id)
     {
-        $transaksi = TransaksiBarang::with(['barang.kategori', 'user'])->find($id);
+        try {
+            $transaksi = TransaksiBarang::with([
+                'barang' => function($query) {
+                    $query->with('kategori');
+                },
+                'user'
+            ])->findOrFail($id);
 
-        if (!$transaksi) {
+            return response()->json([
+                'status' => 'success',
+                'data' => $transaksi
+            ]);
+        } catch (\Exception $e) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Transaksi tidak ditemukan'
             ], 404);
         }
-
-        return response()->json([
-            'status' => 'success',
-            'data' => $transaksi
-        ]);
     }
 
     public function update(Request $request, $id)
     {
-        // Hanya admin yang bisa edit transaksi
-        if (!$request->user()->isAdmin()) {
+        if (! $request->user()->isAdmin()) {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Akses ditolak. Hanya admin yang dapat mengubah transaksi.'
+                'message' => 'Akses ditolak'
             ], 403);
         }
 
-        $transaksi = TransaksiBarang::find($id);
+        try {
+            $transaksi = TransaksiBarang::findOrFail($id);
+            
+            $validator = Validator::make($request->all(), [
+                'barang_id' => 'required|exists:barangs,id',
+                'jenis_transaksi' => 'required|in:masuk,keluar',
+                'jumlah' => 'required|integer|min: 1',
+                'tanggal_transaksi' => 'required|date',
+                'keterangan' => 'nullable|string',
+            ]);
 
-        if (!$transaksi) {
+            if ($validator->fails()) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Validasi gagal',
+                    'errors' => $validator->errors()
+                ], 422);
+            }
+
+            DB::beginTransaction();
+
+            // Kembalikan stok lama
+            $barangLama = Barang::findOrFail($transaksi->barang_id);
+            if ($transaksi->jenis_transaksi === 'masuk') {
+                $barangLama->decrement('stok', $transaksi->jumlah);
+            } else {
+                $barangLama->increment('stok', $transaksi->jumlah);
+            }
+
+            // Update transaksi
+            $transaksi->update([
+                'barang_id' => $request->barang_id,
+                'jenis_transaksi' => $request->jenis_transaksi,
+                'jumlah' => $request->jumlah,
+                'tanggal_transaksi' => $request->tanggal_transaksi,
+                'keterangan' => $request->keterangan,
+            ]);
+
+            // Update stok baru
+            $barangBaru = Barang::findOrFail($request->barang_id);
+            
+            // Validasi stok untuk transaksi keluar
+            if ($request->jenis_transaksi === 'keluar' && $barangBaru->stok < $request->jumlah) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => "Stok tidak mencukupi!  Stok tersedia: {$barangBaru->stok} {$barangBaru->satuan}"
+                ], 400);
+            }
+
+            if ($request->jenis_transaksi === 'masuk') {
+                $barangBaru->increment('stok', $request->jumlah);
+            } else {
+                $barangBaru->decrement('stok', $request->jumlah);
+            }
+
+            DB::commit();
+
+            // Load relationships
+            $transaksi->load([
+                'barang' => function($query) {
+                    $query->with('kategori');
+                },
+                'user'
+            ]);
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Transaksi berhasil diupdate',
+                'data' => $transaksi
+            ]);
+
+        } catch (\Exception $e) {
+            DB::rollBack();
+            Log::error('Error updating transaksi: ' .  $e->getMessage());
+            Log::error('Stack trace: ' .  $e->getTraceAsString());
+            
             return response()->json([
                 'status' => 'error',
-                'message' => 'Transaksi tidak ditemukan'
-            ], 404);
+                'message' => $e->getMessage()
+            ], 500);
         }
-
-        $validator = Validator::make($request->all(), [
-            'keterangan' => 'nullable|string',
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Validasi gagal',
-                'errors' => $validator->errors()
-            ], 422);
-        }
-
-        // Hanya keterangan yang bisa diubah untuk menjaga integritas stok
-        $transaksi->update([
-            'keterangan' => $request->keterangan
-        ]);
-
-        $transaksi->load(['barang.kategori', 'user']);
-
-        return response()->json([
-            'status' => 'success',
-            'message' => 'Transaksi berhasil diubah',
-            'data' => $transaksi
-        ]);
     }
 
     public function destroy(Request $request, $id)
     {
-        // Hanya admin yang bisa hapus transaksi
         if (!$request->user()->isAdmin()) {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Akses ditolak. Hanya admin yang dapat menghapus transaksi.'
+                'message' => 'Akses ditolak'
             ], 403);
         }
 
-        $transaksi = TransaksiBarang::with('barang')->find($id);
-
-        if (!$transaksi) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Transaksi tidak ditemukan'
-            ], 404);
-        }
-
-        DB::beginTransaction();
         try {
+            $transaksi = TransaksiBarang::findOrFail($id);
+
+            DB::beginTransaction();
+
             // Kembalikan stok
+            $barang = Barang::findOrFail($transaksi->barang_id);
             if ($transaksi->jenis_transaksi === 'masuk') {
-                $transaksi->barang->decrement('stok', $transaksi->jumlah);
+                $barang->decrement('stok', $transaksi->jumlah);
             } else {
-                $transaksi->barang->increment('stok', $transaksi->jumlah);
+                $barang->increment('stok', $transaksi->jumlah);
             }
 
             $transaksi->delete();
+
             DB::commit();
 
             return response()->json([
                 'status' => 'success',
-                'message' => 'Transaksi berhasil dihapus dan stok dikembalikan'
+                'message' => 'Transaksi berhasil dihapus'
             ]);
 
         } catch (\Exception $e) {
-            DB::rollback();
+            DB::rollBack();
+            Log::error('Error deleting transaksi: ' . $e->getMessage());
+            Log::error('Stack trace: ' . $e->getTraceAsString());
+            
             return response()->json([
                 'status' => 'error',
-                'message' => 'Terjadi kesalahan saat menghapus transaksi'
+                'message' => $e->getMessage()
             ], 500);
         }
     }
